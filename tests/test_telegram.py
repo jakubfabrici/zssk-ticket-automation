@@ -1,4 +1,5 @@
-"""Telegram bot: linking, per-user isolation and the web's functions."""
+"""Telegram bot: one panel per chat, edited in place; linking, isolation and
+the web's functions."""
 import json
 import re
 import sys
@@ -6,7 +7,6 @@ import time
 
 import pytest
 
-import zssk_auto
 import zssk_bulk
 import zssk_telegram
 import zssk_users
@@ -23,34 +23,51 @@ print("bought: 1  exists: 2")
 
 
 class FakeAPI:
+    """Keeps the chat as Telegram would: messages by id, edits in place."""
+
     def __init__(self, updates=()):
         self.calls = []
         self.updates = list(updates)
+        self.messages = {}            # message_id -> {"chat", "text", "buttons"}
+        self.next_id = 1000
 
     def call(self, method, http_timeout=40, **params):
         self.calls.append((method, params))
         if method == "getUpdates":
             return self.updates
         if method == "sendMessage":
-            return {"message_id": len(self.calls)}
+            self.next_id += 1
+            self.messages[self.next_id] = self._msg(params)
+            return {"message_id": self.next_id}
+        if method == "editMessageText":
+            mid = params["message_id"]
+            if mid not in self.messages:
+                raise RuntimeError("editMessageText: message to edit not found")
+            self.messages[mid] = self._msg(params)
+            return True
+        if method == "deleteMessage":
+            self.messages.pop(params["message_id"], None)
         return True
 
-    def sent(self, chat=None):
-        return [p for m, p in self.calls if m == "sendMessage"
-                and (chat is None or p["chat_id"] == chat)]
+    @staticmethod
+    def _msg(params):
+        rows = (params.get("reply_markup") or {}).get("inline_keyboard", [])
+        return {"chat": params["chat_id"], "text": params["text"],
+                "buttons": {b["text"]: b["callback_data"] for r in rows for b in r}}
 
-    def texts(self, chat=None):
-        return "\n".join(p["text"] for p in self.sent(chat))
+    def count(self, method):
+        return sum(1 for m, _ in self.calls if m == method)
 
-    def buttons(self, chat=None):
-        out = []
-        for p in self.sent(chat):
-            for row in (p.get("reply_markup") or {}).get("inline_keyboard", []):
-                out += [b["callback_data"] for b in row]
-        return out
+    def chat(self, chat):
+        return {mid: m for mid, m in self.messages.items() if m["chat"] == chat}
 
-    def clear(self):
-        self.calls.clear()
+    def panel(self, chat):
+        """The newest message in the chat that has buttons."""
+        mids = [mid for mid, m in self.chat(chat).items() if m["buttons"]]
+        return self.messages[max(mids)] if mids else {"text": "", "buttons": {}}
+
+    def texts(self, chat):
+        return "\n".join(m["text"] for m in self.chat(chat).values())
 
 
 @pytest.fixture
@@ -72,14 +89,30 @@ def env(tmp_path):
     return app, web, bot, api, tmp_path, calls
 
 
-def msg(chat, text, mid=1, kind="private"):
+MID = [500]
+
+
+def msg(chat, text, kind="private", mid=None):
+    MID[0] += 1
+    mid = mid or MID[0]
     return {"update_id": mid, "message": {"message_id": mid, "text": text,
                                           "chat": {"id": chat, "type": kind}}}
 
 
-def cb(chat, data):
-    return {"update_id": 99, "callback_query": {"id": "q", "data": data,
-            "message": {"chat": {"id": chat, "type": "private"}}}}
+def tap(bot, api, chat, label):
+    """Press the button labelled `label` (prefix match) on the current panel."""
+    panel_id = max(mid for mid, m in api.chat(chat).items() if m["buttons"])
+    buttons = api.messages[panel_id]["buttons"]
+    data = next(v for k, v in buttons.items() if k.startswith(label))
+    bot.handle_update({"update_id": 9, "callback_query": {
+        "id": "q", "data": data,
+        "message": {"message_id": panel_id, "chat": {"id": chat, "type": "private"}}}})
+
+
+def raw_cb(bot, chat, data, message_id=None):
+    bot.handle_update({"update_id": 9, "callback_query": {
+        "id": "q", "data": data,
+        "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}}}})
 
 
 def link(bot, uid, chat):
@@ -92,13 +125,13 @@ def person(tmp_path, uid, email="t@test.sk"):
                           zssk_bulk.Person("Test", "Tester", email, "1234567"))
 
 
-def add_route(bot, chat, name="Ke-SNV", time_="12:53", days=(3,)):
-    bot.handle_update(msg(chat, "/novy"))
+def add_route(bot, api, chat, name="Ke-SNV", time_="12:53", days=("Št",)):
+    tap(bot, api, chat, "➕ Nový spoj")
     for text in (name, "Košice", "Spišská Nová Ves", time_, "Ex 618"):
         bot.handle_update(msg(chat, text))
     for d in days:
-        bot.handle_update(cb(chat, f"wd:new:{d}"))
-    bot.handle_update(cb(chat, "wdok:new"))
+        tap(bot, api, chat, d)
+    tap(bot, api, chat, "💾 Hotovo")
     bot.handle_update(msg(chat, "-"))
 
 
@@ -114,16 +147,62 @@ def wait_idle(app):
     time.sleep(0.1)
 
 
+# ---- the panel -------------------------------------------------------------
+
+def test_buttons_edit_one_panel_instead_of_sending_new_messages(env):
+    app, web, bot, api, tmp_path, _ = env
+    link(bot, "jakub", 100)
+    add_route(bot, api, 100)
+    sent_before = api.count("sendMessage")
+    panel_before = max(mid for mid, m in api.chat(100).items() if m["buttons"])
+    tap(bot, api, 100, "✏️ Upraviť")                    # panel shows the route
+    tap(bot, api, 100, "« Späť")
+    tap(bot, api, 100, "🔁 Automaticky")
+    tap(bot, api, 100, "« Späť")
+    tap(bot, api, 100, "« Späť")                         # home
+    tap(bot, api, 100, "Ke-SNV")                         # route again
+    tap(bot, api, 100, "« Späť")
+    assert api.count("sendMessage") == sent_before       # nothing new was sent
+    assert max(mid for mid, m in api.chat(100).items() if m["buttons"]) == panel_before
+    assert "🚆 Moje spoje" in api.panel(100)["text"]
+
+
+def test_typed_answers_are_deleted_and_the_chat_stays_clean(env):
+    app, web, bot, api, tmp_path, _ = env
+    link(bot, "jakub", 100)
+    add_route(bot, api, 100)
+    # only the welcome line and the one panel remain; every typed answer is gone
+    remaining = api.chat(100)
+    assert len(remaining) == 2
+    assert not any(m["text"] in ("Košice", "12:53", "Ex 618") for m in remaining.values())
+
+
+def test_menu_command_replaces_the_panel_at_the_bottom(env):
+    app, web, bot, api, tmp_path, _ = env
+    link(bot, "jakub", 100)
+    old = max(api.chat(100))
+    bot.handle_update(msg(100, "/menu"))
+    assert old not in api.messages                       # old panel removed
+    assert "🚆 Moje spoje" in api.panel(100)["text"]
+
+
+def test_a_panel_that_cannot_be_edited_is_sent_again(env):
+    app, web, bot, api, tmp_path, _ = env
+    link(bot, "jakub", 100)
+    raw_cb(bot, 100, "st", message_id=424242)            # unknown (too old) message
+    assert "Teraz nič nebeží" in api.panel(100)["text"]
+
+
 # ---- linking ---------------------------------------------------------------
 
 def test_unlinked_chat_can_only_link(env):
     app, web, bot, api, tmp_path, _ = env
-    bot.handle_update(msg(100, "/spoje"))
-    assert "Prepojiť Telegram" in api.texts()
+    bot.handle_update(msg(100, "/menu"))
+    assert "Prepojiť Telegram" in api.texts(100)
     bot.handle_update(msg(100, "/start zlykod"))
-    assert "neplatí" in api.texts()
+    assert "neplatí" in api.texts(100)
     link(bot, "jakub", 100)
-    assert "prepojený s účtom jakub" in api.texts()
+    assert "prepojený s účtom jakub" in api.texts(100)
     assert bot.store.uid_for(100) == "jakub"
 
 
@@ -133,9 +212,9 @@ def test_code_is_one_time_and_group_chats_are_ignored(env):
     bot.handle_update(msg(100, f"/start {code}"))
     bot.handle_update(msg(200, f"/start {code}"))
     assert bot.store.uid_for(200) is None
-    api.clear()
-    bot.handle_update(msg(-5, "/spoje", kind="group"))
-    assert api.calls == []
+    before = len(api.calls)
+    bot.handle_update(msg(-5, "/menu", kind="group"))
+    assert len(api.calls) == before
 
 
 def test_unlink(env):
@@ -150,24 +229,25 @@ def test_unlink(env):
 def test_new_route_wizard_saves_through_the_web_validator(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
-    add_route(bot, 100)
+    add_route(bot, api, 100)
     saved = routes(tmp_path, "jakub")
     assert len(saved) == 1
     r = saved[0]
     assert (r["departure"], r["arrival"], r["time"], r["train"]) == \
         ("Košice", "Spišská Nová Ves", "12:53", "Ex 618")
     assert r["weekdays"] == "stv" and r["enabled"] is True
-    assert "Spoj pridaný" in api.texts()
-    assert f"buy:{r['id']}" in api.buttons()
+    panel = api.panel(100)
+    assert "Spoj pridaný" in panel["text"] and "🛒 Kúpiť lístky" in panel["buttons"]
 
 
-def test_wizard_rejects_a_bad_time(env):
+def test_wizard_rejects_a_bad_time_on_the_same_panel(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
-    bot.handle_update(msg(100, "/novy"))
+    tap(bot, api, 100, "➕ Nový spoj")
     for text in ("X", "A", "B", "o druhej"):
         bot.handle_update(msg(100, text))
-    assert "HH:MM" in api.texts()
+    assert "HH:MM" in api.panel(100)["text"]
+    assert "Názov: X" in api.panel(100)["text"]
     assert routes(tmp_path, "jakub") == []
 
 
@@ -175,47 +255,53 @@ def test_users_see_only_their_own_routes(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
     link(bot, "peter", 200)
-    add_route(bot, 100, name="Jakubov")
-    api.clear()
-    bot.handle_update(msg(200, "/spoje"))
+    add_route(bot, api, 100, name="Jakubov")
+    bot.handle_update(msg(200, "/menu"))
     assert "Jakubov" not in api.texts(200)
+    assert not any("Jakubov" in b for b in api.panel(200)["buttons"])
     rid = routes(tmp_path, "jakub")[0]["id"]
-    bot.handle_update(cb(200, f"delok:{rid}"))           # peter cannot touch it
+    raw_cb(bot, 200, f"delok:{rid}")                     # peter cannot touch it
     assert routes(tmp_path, "jakub")
 
 
 def test_edit_toggle_days_and_delete(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
-    add_route(bot, 100)
-    rid = routes(tmp_path, "jakub")[0]["id"]
-    bot.handle_update(cb(100, f"ef:{rid}:time"))
+    add_route(bot, api, 100)
+    tap(bot, api, 100, "✏️ Upraviť")
+    tap(bot, api, 100, "Čas")
     bot.handle_update(msg(100, "13:53"))
     assert routes(tmp_path, "jakub")[0]["time"] == "13:53"
-    bot.handle_update(cb(100, f"ef:{rid}:weekdays"))
-    bot.handle_update(cb(100, f"wd:e{rid}:0"))
-    bot.handle_update(cb(100, f"wdok:e{rid}"))
+    assert "Čas: 13:53" in api.panel(100)["buttons"]
+    tap(bot, api, 100, "Dni")
+    tap(bot, api, 100, "Po")
+    tap(bot, api, 100, "💾 Hotovo")
     assert routes(tmp_path, "jakub")[0]["weekdays"] == "po,stv"
-    bot.handle_update(cb(100, f"tog:{rid}"))
+    tap(bot, api, 100, "« Späť")
+    tap(bot, api, 100, "⏸ Vypnúť")
     assert routes(tmp_path, "jakub")[0]["enabled"] is False
-    bot.handle_update(cb(100, f"delok:{rid}"))
+    assert "vypnutý" in api.panel(100)["text"]
+    tap(bot, api, 100, "🗑 Zmazať")
+    tap(bot, api, 100, "Áno, zmazať")
     assert routes(tmp_path, "jakub") == []
+    assert "zmazaný" in api.panel(100)["text"]
 
 
 def test_auto_schedule_on_and_off(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
-    add_route(bot, 100)
-    rid = routes(tmp_path, "jakub")[0]["id"]
-    bot.handle_update(cb(100, f"auto:{rid}"))
-    bot.handle_update(cb(100, f"wd:a{rid}:3"))           # Po + Št
-    bot.handle_update(cb(100, f"atime:{rid}"))
+    add_route(bot, api, 100)
+    tap(bot, api, 100, "🔁 Automaticky")
+    tap(bot, api, 100, "Št")                             # Po (default) + Št
+    tap(bot, api, 100, "⏰ Čas")
     bot.handle_update(msg(100, "07:30"))
-    bot.handle_update(cb(100, f"aon:{rid}"))
+    assert "Po, Št o 07:30" in api.panel(100)["text"]
+    tap(bot, api, 100, "✅ Uložiť a zapnúť")
     r = routes(tmp_path, "jakub")[0]
     assert r["auto"] == {"weekdays": [0, 3], "time": "07:30"} and r["auto_since"]
-    assert "každý pondelok a štvrtok o 07:30" in api.texts()
-    bot.handle_update(cb(100, f"aoff:{rid}"))
+    assert "každý pondelok a štvrtok o 07:30" in api.panel(100)["text"]
+    tap(bot, api, 100, "🔁 Automaticky")
+    tap(bot, api, 100, "⛔ Vypnúť")
     assert routes(tmp_path, "jakub")[0]["auto"] is None
 
 
@@ -224,25 +310,28 @@ def test_auto_schedule_on_and_off(env):
 def test_buy_needs_person_then_confirms_and_notifies(env):
     app, web, bot, api, tmp_path, calls = env
     link(bot, "jakub", 100)
-    add_route(bot, 100)
-    rid = routes(tmp_path, "jakub")[0]["id"]
-    bot.handle_update(cb(100, f"buy:{rid}"))
-    assert "osobné údaje" in api.texts()
+    add_route(bot, api, 100)
+    tap(bot, api, 100, "🛒 Kúpiť lístky")
+    assert "osobné údaje" in api.panel(100)["text"]
     person(tmp_path, "jakub")
-    api.clear()
-    bot.handle_update(cb(100, f"buy:{rid}"))
-    assert "Pokračovať?" in api.texts() and f"buyok:{rid}" in api.buttons()
+    tap(bot, api, 100, "« Menu")
+    tap(bot, api, 100, "Ke-SNV")
+    tap(bot, api, 100, "🛒 Kúpiť lístky")
+    assert "✅ Áno, kúpiť" in api.panel(100)["buttons"]
     assert not calls.exists()                            # nothing before the yes
-    bot.handle_update(cb(100, f"buyok:{rid}"))
-    wait_idle(app)                       # finishes before the bot ever looks
+    tap(bot, api, 100, "✅ Áno, kúpiť")
+    assert "Kupujem lístky" in api.panel(100)["text"]
+    wait_idle(app)                                       # ends before the bot looks
     argv = json.loads(calls.read_text().splitlines()[0])
-    assert "--confirm" in argv and rid in argv
-    api.clear()
+    assert "--confirm" in argv
+    sent = api.count("sendMessage")
     bot.watch_runner()
-    assert "✅ Hotovo" in api.texts(100) and "bought: 1  exists: 2" in api.texts(100)
-    api.clear()
-    bot.watch_runner()                   # reported once only
-    assert api.sent() == []
+    assert api.count("sendMessage") == sent + 1          # one new notice
+    notice = api.messages[max(api.chat(100))]
+    assert "✅ Hotovo" in notice["text"] and "bought: 1  exists: 2" in notice["text"]
+    assert "📊 Detail" in notice["buttons"]
+    bot.watch_runner()                                   # reported once only
+    assert api.count("sendMessage") == sent + 1
 
 
 def test_runs_before_the_bot_started_are_not_announced(env):
@@ -252,18 +341,17 @@ def test_runs_before_the_bot_started_are_not_announced(env):
                                owner="jakub")
     wait_idle(app)
     fresh = zssk_telegram.Bot(app, api)
-    api.clear()
+    sent = api.count("sendMessage")
     fresh.watch_runner()
-    assert api.sent() == []
+    assert api.count("sendMessage") == sent
 
 
 def test_test_run_is_a_dry_run(env):
     app, web, bot, api, tmp_path, calls = env
     link(bot, "jakub", 100)
     person(tmp_path, "jakub")
-    add_route(bot, 100)
-    rid = routes(tmp_path, "jakub")[0]["id"]
-    bot.handle_update(cb(100, f"test:{rid}"))
+    add_route(bot, api, 100)
+    tap(bot, api, 100, "🧪 Vyskúšať")
     wait_idle(app)
     assert "--dry-run" in json.loads(calls.read_text().splitlines()[0])
 
@@ -272,25 +360,28 @@ def test_status_and_stop_respect_ownership_and_admin(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)                              # admin
     link(bot, "peter", 200)
+    app.config["USERS"].add("anna")
+    link(bot, "anna", 400)
     runner = app.config["RUNNER"]
     runner.start([sys.executable, "-c", "import time; time.sleep(30)"],
                  "peter: NÁKUP (x)", owner="peter")
     try:
-        api.clear()
-        bot.handle_update(msg(300, "/stav"))             # unlinked: nothing leaks
-        assert "peter" not in api.texts()
         bot.handle_update(msg(200, "/stav"))
-        assert "Beží: peter: NÁKUP" in api.texts(200)
-        bot.handle_update(msg(100, "/stav"))
-        assert "používateľa peter" in api.texts(100) and "stopx" in api.buttons(100)
-        app.config["USERS"].add("anna")
-        link(bot, "anna", 400)
-        bot.handle_update(msg(400, "/stop"))
-        assert "nemôžeš ho zastaviť" in api.texts(400)
+        assert "Beží: NÁKUP (x)" in api.panel(200)["text"]
+        bot.handle_update(msg(400, "/stav"))
+        assert "iného používateľa" in api.panel(400)["text"]
+        assert "peter" not in api.panel(400)["text"]
+        assert not any("Zastaviť" in b for b in api.panel(400)["buttons"])
+        raw_cb(bot, 400, "stopxok")
         assert runner.status()["running"]
-        bot.handle_update(cb(100, "stopx"))
+        bot.handle_update(msg(100, "/stav"))
+        assert "používateľa peter" in api.panel(100)["text"]
+        tap(bot, api, 100, "⏹ Zastaviť cudzí beh")
+        assert "Naozaj" in api.panel(100)["text"]
+        tap(bot, api, 100, "Áno, zastaviť")
         wait_idle(app)
         assert not runner.status()["running"]
+        assert "zastavený" in api.panel(100)["text"]
     finally:
         runner.stop(grace=2)
 
@@ -299,13 +390,12 @@ def test_busy_runner_is_reported(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
     person(tmp_path, "jakub")
-    add_route(bot, 100)
-    rid = routes(tmp_path, "jakub")[0]["id"]
+    add_route(bot, api, 100)
     runner = app.config["RUNNER"]
     runner.start([sys.executable, "-c", "import time; time.sleep(30)"], "x", owner="peter")
     try:
-        bot.handle_update(cb(100, f"test:{rid}"))
-        assert "iný nákup" in api.texts()
+        tap(bot, api, 100, "🧪 Vyskúšať")
+        assert "iný nákup" in api.panel(100)["text"]
     finally:
         runner.stop(grace=2)
 
@@ -328,18 +418,16 @@ def test_automatic_run_start_is_announced(env):
 def test_person_flow_saves_and_deletes_the_messages(env):
     app, web, bot, api, tmp_path, _ = env
     link(bot, "jakub", 100)
-    bot.handle_update(cb(100, "person"))
-    for i, text in enumerate(("Jano", "Novak", "zle", "jano@test.sk", "7654321"), 10):
-        bot.handle_update(msg(100, text, mid=i))
+    tap(bot, api, 100, "👤 Údaje")
+    tap(bot, api, 100, "✏️ Upraviť údaje")
+    for text in ("Jano", "Novak", "zle", "jano@test.sk", "7654321"):
+        bot.handle_update(msg(100, text))
     p = zssk_bulk.load_person(zssk_users.person_file(tmp_path / "etc", "jakub"))
     assert (p.name, p.surname, p.email, p.train_card) == \
         ("Jano", "Novak", "jano@test.sk", "7654321")
-    deleted = [params["message_id"] for m, params in api.calls if m == "deleteMessage"]
-    assert deleted == [10, 11, 12, 13, 14]
-    api.clear()
-    bot.handle_update(msg(100, "/udaje"))
-    text = api.texts()
-    assert "j***@test.sk" in text and "7654321" not in text
+    assert "7654321" not in api.texts(100) and "jano@test.sk" not in api.texts(100)
+    panel = api.panel(100)["text"]
+    assert "Údaje uložené" in panel and "j***@test.sk" in panel
 
 
 # ---- web side --------------------------------------------------------------

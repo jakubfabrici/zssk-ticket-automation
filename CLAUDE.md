@@ -25,7 +25,7 @@ pve sú historické kópie, do repozitára sa zlúčili 2. 10. 2026.
 ## Nasadenie zmeny
 
 1. Zmeň kód tu, spusti testy: `python -m pytest -q` vo venv s Flask,
-   Selenium a pytest (188 testov, browserové sa preskočia bez Firefoxu).
+   Selenium a pytest (194 testov, browserové sa preskočia bez Firefoxu).
 2. Commit a push do pracovnej vetvy, PR do `main`.
 3. Nasadenie kódu (bez reinštalácie, zachová `/etc/zssk` aj `/var/lib/zssk`):
    v LXC 121 naklonuj vetvu do `/opt/zssk-src`, zálohuj súbory z
@@ -92,6 +92,10 @@ Overenie nasadenia: porovnaj `md5sum` súborov v `/opt/zssk` s repozitárom.
   (15 min) a pošle botovi `/start <kód>`. Väzby a kódy sú v
   `/etc/zssk/telegram.json` (0600). Bot obsluhuje len súkromné chaty
   prepojených používateľov.
+- Ovládanie: jeden panel na chat, tlačidlá ho upravujú na mieste
+  (`editMessageText`), napísané odpovede bot hneď maže. `/menu` pošle nový
+  panel dole a starý zmaže. Nové správy posiela len oznam o konci behu a o
+  štarte automatického nákupu.
 - Len vo webe: heslo do ZSSK konta, pauza medzi nákupmi, správa používateľov.
   Osobné údaje zadané v bote sa po uložení zmažú z chatu.
 
